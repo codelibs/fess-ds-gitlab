@@ -158,14 +158,22 @@ public class GitLabDataStoreTest extends UnitDsTestCase {
     }
 
     private void crawl(final DataStoreParams paramMap) {
+        crawl(paramMap, "gitlab.roles", "Rconfig");
+    }
+
+    /** Crawls with a {@code role} script, or without one when it is null, and with a Permissions field. */
+    private void crawl(final DataStoreParams paramMap, final String roleScript, final String... permissions) {
         final Map<String, String> scriptMap = new LinkedHashMap<>();
+        if (roleScript != null) {
+            scriptMap.put(ROLE, roleScript);
+        }
         scriptMap.put("url", "gitlab.url");
         scriptMap.put("title", "gitlab.title");
         scriptMap.put("content", "gitlab.content");
         scriptMap.put("type", "gitlab.type");
         scriptMap.put("secret", "token");
         final Map<String, Object> defaultDataMap = new HashMap<>();
-        defaultDataMap.put(ROLE, List.of("Rconfig"));
+        defaultDataMap.put(ROLE, List.of(permissions));
         dataStore.storeData(new DataConfig(), callback, paramMap, scriptMap, defaultDataMap);
     }
 
@@ -221,9 +229,9 @@ public class GitLabDataStoreTest extends UnitDsTestCase {
     }
 
     private static final List<String> GUEST_AND_UP =
-            List.of("1developer", "1gary", "1maintainer", "1owner", "1planner", "1reporter", "1security");
+            List.of("1developer", "1gary", "1maintainer", "1owner", "1planner", "1reporter", "1security", "Rconfig");
 
-    private static final List<String> REPORTER_AND_UP = List.of("1developer", "1maintainer", "1owner", "1reporter", "1security");
+    private static final List<String> REPORTER_AND_UP = List.of("1developer", "1maintainer", "1owner", "1reporter", "1security", "Rconfig");
 
     // ===== documents =====
 
@@ -547,7 +555,7 @@ public class GitLabDataStoreTest extends UnitDsTestCase {
 
         crawl(params("content", "issues"));
 
-        assertEquals(List.of("1active", "1later"), roles("/issues/1"));
+        assertEquals(List.of("1active", "1later", "Rconfig"), roles("/issues/1"));
     }
 
     @Test
@@ -558,7 +566,7 @@ public class GitLabDataStoreTest extends UnitDsTestCase {
 
         crawl(params("content", "issues"));
 
-        assertEquals(List.of("1alice"), roles("/issues/1"));
+        assertEquals(List.of("1alice", "Rconfig"), roles("/issues/1"));
     }
 
     @Test
@@ -590,7 +598,7 @@ public class GitLabDataStoreTest extends UnitDsTestCase {
 
         crawl(params("content", "issues"));
 
-        assertEquals(List.of("1alice"), roles("/issues/1"));
+        assertEquals(List.of("1alice", "Rconfig"), roles("/issues/1"));
     }
 
     @Test
@@ -602,7 +610,7 @@ public class GitLabDataStoreTest extends UnitDsTestCase {
 
         crawl(params("user_name", "email", "content", "issues"));
 
-        assertEquals(List.of("1alice@example.com"), roles("/issues/1"));
+        assertEquals(List.of("1alice@example.com", "Rconfig"), roles("/issues/1"));
     }
 
     @Test
@@ -630,15 +638,15 @@ public class GitLabDataStoreTest extends UnitDsTestCase {
         crawl(params("default_permissions", "{group}audit"));
 
         for (final Map<String, Object> dataMap : callback.getDataMaps()) {
-            assertEquals(List.of("1alice", "2audit"), ((List<?>) dataMap.get(ROLE)).stream().map(String::valueOf).sorted().toList());
+            assertEquals(List.of("1alice", "2audit", "Rconfig"),
+                    ((List<?>) dataMap.get(ROLE)).stream().map(String::valueOf).sorted().toList());
         }
     }
 
     @Test
-    public void test_guestCannotBeGrantedToEveryProject() {
+    public void test_guestCannotBeGrantedToEveryInternalProject() {
         defaultRoutes();
 
-        assertTrue("default", fails(params("default_permissions", "{role}guest")).contains("default_permissions"));
         assertTrue("internal", fails(params("internal_permissions", "{role}guest")).contains("internal_permissions"));
         assertTrue("not a permission", fails(params("public_permissions", "{role}")).contains("public_permissions"));
         assertEquals(0, callback.size());
@@ -652,7 +660,7 @@ public class GitLabDataStoreTest extends UnitDsTestCase {
 
             crawl(params());
 
-            assertEquals(List.of("1alice"), roles("/issues/1"));
+            assertEquals(List.of("1alice", "Rconfig"), roles("/issues/1"));
         }
     }
 
@@ -665,9 +673,9 @@ public class GitLabDataStoreTest extends UnitDsTestCase {
             crawl(params("public_permissions", "{role}guest", "internal_permissions", "{group}staff"));
 
             final List<String> expected = switch (visibility) {
-            case "public" -> List.of("1alice", "Rguest");
-            case "internal" -> List.of("1alice", "2staff");
-            default -> List.of("1alice");
+            case "public" -> List.of("1alice", "Rconfig", "Rguest");
+            case "internal" -> List.of("1alice", "2staff", "Rconfig");
+            default -> List.of("1alice", "Rconfig");
             };
             for (final String url : List.of("/issues/1", "/merge_requests/1", "/README.md", "/home")) {
                 assertEquals(visibility + url, expected, roles(url));
@@ -699,7 +707,7 @@ public class GitLabDataStoreTest extends UnitDsTestCase {
 
         crawl(params("public_permissions", "{role}guest"));
 
-        assertEquals(List.of("Rguest"), roles("/README.md"));
+        assertEquals(List.of("Rconfig", "Rguest"), roles("/README.md"));
     }
 
     @Test
@@ -737,16 +745,77 @@ public class GitLabDataStoreTest extends UnitDsTestCase {
     }
 
     @Test
-    public void test_withoutPermissionSyncTheConfiguredRolesAreUsed() {
+    public void test_withoutARoleReferenceOnlyThePermissionsFieldApplies() {
+        defaultRoutes();
+        projects(project(1, "group/app", "public"));
+        // a guest may read neither the files nor the merge requests
+        members(member(1, "gary", 10));
+
+        crawl(params("user_name", "", "default_permissions", "{group}audit", "public_permissions", "{role}guest"), null, "Rconfig");
+
+        assertEquals(4, callback.size());
+        for (final String url : List.of("/issues/1", "/merge_requests/1", "/README.md", "/home")) {
+            assertEquals(url, List.of("Rconfig"), roles(url));
+        }
+        assertEquals(0, server.count("/users"));
+        assertEquals(0, server.count("/projects/1/members/all"));
+        assertEquals(0, server.count("/projects/1/users"));
+    }
+
+    @Test
+    public void test_thereIsNoSwitchBesideTheScript() {
+        defaultRoutes();
+
+        crawl(params("permission_sync", "false", "content", "issues"));
+
+        assertEquals(List.of("1alice", "Rconfig"), roles("/issues/1"));
+    }
+
+    @Test
+    public void test_guestInDefaultPermissionsIsWarnedAbout() {
+        defaultRoutes();
+
+        final List<String> warnings = warnings(() -> crawl(params("default_permissions", "{role}guest")));
+
+        assertEquals(List.of("1alice", "Rconfig", "Rguest"), roles("/issues/1"));
+        assertEquals(warnings.toString(), 1, guestWarnings(warnings));
+    }
+
+    @Test
+    public void test_guestInThePermissionsFieldIsWarnedAboutOncePerCrawl() {
+        defaultRoutes();
+
+        final List<String> warnings = warnings(() -> crawl(params(), "gitlab.roles", "Rguest"));
+
+        assertEquals(List.of("1alice", "Rguest"), roles("/issues/1"));
+        assertEquals(warnings.toString(), 1, guestWarnings(warnings));
+    }
+
+    @Test
+    public void test_noGuestWarningForPublicPermissionsOrWithoutARoleReference() {
         defaultRoutes();
         projects(project(1, "group/app", "public"));
 
-        crawl(params("permission_sync", "false", "user_name", "", "default_permissions", "{group}audit", "public_permissions",
-                "{role}guest"));
+        final List<String> warnings = warnings(() -> {
+            crawl(params("public_permissions", "{role}guest"));
+            crawl(params("default_permissions", "{role}guest"), null, "Rguest");
+        });
 
-        assertEquals(List.of("2audit", "Rconfig"), roles("/issues/1"));
-        assertEquals(0, server.count("/projects/1/members/all"));
-        assertEquals(0, server.count("/projects/1/users"));
+        assertEquals(warnings.toString(), 0, guestWarnings(warnings));
+    }
+
+    private List<String> warnings(final Runnable runnable) {
+        final TestLogAppender appender = TestLogAppender.attachTo(GitLabDataStore.class);
+        try {
+            runnable.run();
+            return appender.warnings();
+        } finally {
+            appender.detach();
+        }
+    }
+
+    private static long guestWarnings(final List<String> warnings) {
+        return warnings.stream().filter(message -> message.contains("guest role")).count();
     }
 
     // ===== scope =====
@@ -898,15 +967,17 @@ public class GitLabDataStoreTest extends UnitDsTestCase {
     // ===== keep_expires_docs =====
 
     @Test
-    public void test_keepExpiresDocsIsOffWhilePermissionsAreSynced() {
-        assertEquals("false", keepExpiresDocs("user_name=username"));
-        assertNull(keepExpiresDocs("permission_sync=false"));
-        assertEquals("true", keepExpiresDocs("keep_expires_docs=true"));
+    public void test_keepExpiresDocsIsOffWhileTheRolesAreUsed() {
+        assertEquals("false", keepExpiresDocs("user_name=username", "role=gitlab.roles"));
+        assertNull("no reference", keepExpiresDocs("user_name=username", "url=gitlab.url"));
+        assertNull("no script", keepExpiresDocs("user_name=username", ""));
+        assertEquals("true", keepExpiresDocs("keep_expires_docs=true", "role=gitlab.roles"));
     }
 
-    private String keepExpiresDocs(final String handlerParameter) {
+    private String keepExpiresDocs(final String handlerParameter, final String handlerScript) {
         final DataConfig dataConfig = new DataConfig();
         dataConfig.setHandlerParameter(handlerParameter);
+        dataConfig.setHandlerScript(handlerScript);
         dataConfig.setBoost(1.0f);
         final GitLabDataStore store = new GitLabDataStore() {
             @Override

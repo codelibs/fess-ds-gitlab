@@ -10,7 +10,7 @@ GitLab Data Store for Fess
 
 GitLab Data Store is an extension for Fess Data Store Crawling. It indexes the issues, merge
 requests, comments, text files of the default branch and project wiki pages of a self-managed GitLab,
-and limits each document to the project members who may read it.
+and can limit each document to the project members who may read it.
 
 It needs Fess 15.11 or later: an older Fess removes the documents of earlier crawls when a crawl
 fails. It is tested with GitLab CE 19.7.
@@ -49,6 +49,7 @@ title=gitlab.title
 content=gitlab.content
 digest=gitlab.content
 last_modified=gitlab.updated
+role=gitlab.roles
 ```
 
 `updated` is empty for files and wiki pages: the listings which are read do not report it.
@@ -64,6 +65,7 @@ last_modified=gitlab.updated
 | `gitlab.content` | The description followed by the comments, the file, or the wiki text. |
 | `gitlab.path` | Files. |
 | `gitlab.number`, `gitlab.author`, `gitlab.labels`, `gitlab.state`, `gitlab.created`, `gitlab.updated` | Issues and merge requests. |
+| `gitlab.roles` | The roles of those who may read the document; see [Permissions](#permissions). |
 
 ## Parameters
 
@@ -75,11 +77,10 @@ last_modified=gitlab.updated
 | `content` | Any of `issues`, `merge_requests`, `files`, `wiki`. | all of them |
 | `file_suffixes` | Comma-separated suffixes of the files to index, ignoring case. | `.md,.markdown,.txt,.rst,.adoc` |
 | `max_file_size` | Largest file to index, in bytes. | `10485760` |
-| `permission_sync` | Whether the roles come from GitLab. | `true` |
-| `user_name` | What a Fess user is called: `username` or `email`. Required while `permission_sync` is on. | |
-| `default_permissions` | Permissions such as `{role}admin`, added to every document. | |
-| `public_permissions` | Permissions added to what everyone may see of public projects, such as `{role}guest`. | |
-| `internal_permissions` | Permissions added to what every signed-in user may see of internal projects, such as `{group}staff`. | |
+| `user_name` | What a Fess user is called: `username` or `email`. Required when a script uses `gitlab.roles`. | |
+| `default_permissions` | Permissions such as `{role}admin`, added to `gitlab.roles`. | |
+| `public_permissions` | Permissions added to `gitlab.roles` for what everyone may see of public projects, such as `{role}guest`. | |
+| `internal_permissions` | Permissions added to `gitlab.roles` for what every signed-in user may see of internal projects, such as `{group}staff`. | |
 | `max_retry_count` | Retries of a failed request. | `3` |
 | `connection_timeout`, `read_timeout` | Milliseconds. | `10000`, `30000` |
 
@@ -99,9 +100,30 @@ Features which are turned off in a project are not read. Archived projects are i
 
 ## Permissions
 
-With `permission_sync` on, the roles of a document are the users who are members of its project,
-directly, through a group or through an invited group, and whose role there is high enough. The
-**Permissions** field of the data config is not applied, and there are no group roles.
+The plugin offers who may read a document as `gitlab.roles`, and the script decides whether to use
+it:
+
+```
+role=gitlab.roles
+```
+
+`gitlab.roles` holds:
+
+- the users who are members of the project of the document, directly, through a group or through an
+  invited group, and whose role there is high enough;
+- `default_permissions`;
+- the **Permissions** field of the data config;
+- `public_permissions` or `internal_permissions`, for a public or internal project.
+
+There are no group roles.
+
+**Remove `{role}guest` from the Permissions field.** A new data config has it by default, and it is
+added to `gitlab.roles` like the rest of the field, so private content is searchable by everyone until
+it is removed. A crawl logs a warning when the field or `default_permissions` holds a guest role.
+
+Without a script value which refers to `gitlab.roles`, a document has just the **Permissions** field:
+no member is looked up, `user_name` is not needed, and `default_permissions`, `public_permissions` and
+`internal_permissions` have no effect.
 
 | Document | Members who get a role |
 | --- | --- |
@@ -110,6 +132,9 @@ directly, through a group or through an invited group, and whose role there is h
 
 These are the same for private, internal and public projects. Users who are blocked, deactivated,
 banned or locked get no role, nor do memberships which expire today or earlier.
+
+A kind of content for which there is no member, and no permission from the parameters, is not indexed
+while `gitlab.roles` is used, whatever the **Permissions** field holds.
 
 `user_name` says which name of a GitLab user matches the name Fess knows:
 
@@ -123,8 +148,8 @@ gets no role.
 
 ### Public and internal projects
 
-Without `public_permissions` and `internal_permissions`, the documents of public and internal
-projects are found by their members only. Setting them is your statement about who those are:
+Without `public_permissions` and `internal_permissions`, `gitlab.roles` names no one else for public
+and internal projects than for private ones. Setting them is your statement about who those are:
 
 - `public_permissions` is added to the documents of public projects. With `{role}guest` anonymous
   searches find them; check that your GitLab really shows public projects to people who are not
@@ -139,10 +164,6 @@ Neither is added for a feature which is set to "Only project members".
 show public projects to signed-in users as well, add a permission they all have, such as
 `{role}guest,{group}staff`.
 
-`default_permissions` must not grant the guest role. With `permission_sync=false`, the
-**Permissions** field of the data config applies, plus `default_permissions`; `public_permissions`
-and `internal_permissions` are not used.
-
 ## Failures and revocation
 
 Every crawl reads everything. When a project, a listing, a permission lookup, an item or a file
@@ -150,7 +171,7 @@ cannot be read, or a document cannot be indexed, the crawl fails, so Fess keeps 
 previous crawls. The crawler job still ends as `ok`; see the failure URLs and the crawler log.
 Requests answered with 429 or 5xx are repeated, after the time `Retry-After` names.
 
-While `permission_sync` is on, `keep_expires_docs=false` is set unless the data config sets it, so a
+When a script uses `gitlab.roles`, `keep_expires_docs=false` is set unless the data config sets it, so a
 crawl which succeeds removes the documents which were not read, including those with the roles of a
 user whose access was revoked. **While crawls fail, those documents stay searchable until they
 expire** (the cleanup period, 3 days by default), so watch the failure URLs.

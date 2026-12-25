@@ -52,8 +52,8 @@ import org.codelibs.fess.util.ComponentUtil;
 import com.fasterxml.jackson.databind.JsonNode;
 
 /**
- * Indexes the issues, merge requests, text files and wiki pages of GitLab projects, with the members
- * who may read them as the roles of the documents.
+ * Indexes the issues, merge requests, text files and wiki pages of GitLab projects. The members who
+ * may read them are offered to the crawl script as {@code gitlab.roles}.
  *
  * <p>
  * Every run is a full crawl. When anything cannot be read, {@code storeData} throws, so Fess keeps the
@@ -72,8 +72,6 @@ public class GitLabDataStore extends AbstractDataStore {
     protected static final String FILE_SUFFIXES_PARAM = "file_suffixes";
     /** Maximum size of an indexed file in bytes. */
     protected static final String MAX_FILE_SIZE_PARAM = "max_file_size";
-    /** Whether the roles come from GitLab. */
-    protected static final String PERMISSION_SYNC_PARAM = "permission_sync";
     /** What a user of Fess is called: {@code username} or {@code email}. */
     protected static final String USER_NAME_PARAM = "user_name";
     /** Permissions added to every document. */
@@ -84,6 +82,9 @@ public class GitLabDataStore extends AbstractDataStore {
     protected static final String INTERNAL_PERMISSIONS_PARAM = "internal_permissions";
 
     private static final String KEEP_EXPIRES_DOCS_PARAM = "keep_expires_docs";
+
+    /** The script value which holds the roles; the members are looked up only when a script refers to it. */
+    private static final String ROLES_VALUE = "gitlab.roles";
 
     private static final Set<String> VISIBILITIES = Set.of("private", "internal", "public");
 
@@ -128,16 +129,15 @@ public class GitLabDataStore extends AbstractDataStore {
 
     @Override
     public void store(final DataConfig config, final IndexUpdateCallback callback, final DataStoreParams initParamMap) {
-        final Map<String, String> params = config.getHandlerParameterMap();
         // The roles are part of the document ID, so a revoked user would keep the old documents until they expire.
-        if (isPermissionSync(params.get(PERMISSION_SYNC_PARAM)) && !params.containsKey(KEEP_EXPIRES_DOCS_PARAM)) {
+        if (usesRoles(config.getHandlerScriptMap()) && !config.getHandlerParameterMap().containsKey(KEEP_EXPIRES_DOCS_PARAM)) {
             initParamMap.put(KEEP_EXPIRES_DOCS_PARAM, Constants.FALSE);
         }
         super.store(config, callback, initParamMap);
     }
 
     /** The settings of one crawl. */
-    private record Settings(List<Content> content, List<String> suffixes, int maxFileSize, boolean permissionSync,
+    private record Settings(List<Content> content, List<String> suffixes, int maxFileSize, boolean useRoles,
             GitLabReaders.UserName userName, List<String> defaultRoles, List<String> publicRoles, List<String> internalRoles,
             List<String> projects) {
     }
@@ -154,7 +154,10 @@ public class GitLabDataStore extends AbstractDataStore {
     @Override
     protected void storeData(final DataConfig dataConfig, final IndexUpdateCallback callback, final DataStoreParams paramMap,
             final Map<String, String> scriptMap, final Map<String, Object> defaultDataMap) {
-        final Settings settings = readSettings(paramMap);
+        final Settings settings = readSettings(paramMap, usesRoles(scriptMap));
+        if (settings.useRoles()) {
+            warnIfGuestRoles(settings, defaultDataMap);
+        }
         final GitLabClient client = createClient(paramMap);
         client.setAlive(() -> alive);
 
@@ -166,7 +169,7 @@ public class GitLabDataStore extends AbstractDataStore {
             }
         }
         final Crawl crawl = new Crawl(dataConfig, callback, paramMap, scriptMap, defaultDataMap, client, settings,
-                settings.permissionSync() ? new GitLabReaders(client, settings.userName()) : null, new ArrayList<>());
+                settings.useRoles() ? new GitLabReaders(client, settings.userName()) : null, new ArrayList<>());
 
         final List<String> failed = new ArrayList<>();
         for (final String name : settings.projects().isEmpty() ? List.copyOf(listed.keySet()) : settings.projects()) {
@@ -207,6 +210,27 @@ public class GitLabDataStore extends AbstractDataStore {
         return new GitLabClient(paramMap);
     }
 
+    private static boolean usesRoles(final Map<String, String> scriptMap) {
+        return scriptMap.values().stream().anyMatch(value -> value != null && value.contains(ROLES_VALUE));
+    }
+
+    private static void warnIfGuestRoles(final Settings settings, final Map<String, Object> defaultDataMap) {
+        final Set<String> guestRoles = new LinkedHashSet<>(settings.defaultRoles());
+        guestRoles.addAll(getConfigRoles(defaultDataMap));
+        guestRoles.retainAll(ComponentUtil.getFessConfig().getSearchGuestRoleList());
+        if (!guestRoles.isEmpty()) {
+            logger.warn("{} holds the guest role(s) {}, so anonymous searches find every document. Remove "
+                    + "{role}guest from the Permissions of the crawl config (and from {}) to restrict the documents to the members "
+                    + "of their project.", ROLES_VALUE, guestRoles, DEFAULT_PERMISSIONS_PARAM);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<String> getConfigRoles(final Map<String, Object> defaultDataMap) {
+        return defaultDataMap.get(ComponentUtil.getFessConfig().getIndexFieldRole()) instanceof final List<?> roles ? (List<String>) roles
+                : List.of();
+    }
+
     private void checkAlive() {
         if (!alive) {
             throw new DataStoreException("The GitLab crawl was stopped.");
@@ -230,16 +254,20 @@ public class GitLabDataStore extends AbstractDataStore {
             throw new DataStoreException("The token may not read the issues of the project.");
         }
         // first, so that no document is stored when the readers are unknown
-        final GitLabReaders.Members members = crawl.settings().permissionSync() ? crawl.readers().of(id) : null;
+        final GitLabReaders.Members members = crawl.settings().useRoles() ? crawl.readers().of(id) : null;
         final Project project = new Project(path, webUrl, "/projects/" + id, node);
         logger.info("Crawling the GitLab project {}.", path);
         for (final Content content : contents) {
             checkAlive();
-            final List<String> roles = getRoles(crawl, node, visibility, content, members);
-            if (crawl.settings().permissionSync() && roles.isEmpty()) {
+            final Set<String> granted =
+                    members == null ? new LinkedHashSet<>() : getGrantedRoles(crawl.settings(), node, visibility, content, members);
+            // decided before the Permissions field is added, which would name a reader for any content
+            if (members != null && granted.isEmpty()) {
                 logger.info("Nobody may read the {} of {}; they are not indexed.", content.id(), path);
                 continue;
             }
+            granted.addAll(getConfigRoles(crawl.defaultDataMap()));
+            final List<String> roles = List.copyOf(granted);
             switch (content) {
             case ISSUES -> crawlIssuables(crawl, project, "issues", "issue", roles);
             case MERGE_REQUESTS -> crawlIssuables(crawl, project, "merge_requests", "merge_request", roles);
@@ -262,27 +290,20 @@ public class GitLabDataStore extends AbstractDataStore {
         return available;
     }
 
-    @SuppressWarnings("unchecked")
-    private static List<String> getRoles(final Crawl crawl, final JsonNode project, final String visibility, final Content content,
-            final GitLabReaders.Members members) {
-        final Settings settings = crawl.settings();
-        final Set<String> roles = new LinkedHashSet<>();
-        if (members != null) {
-            roles.addAll(members.atLeast(content.accessLevel));
-        } else if (crawl.defaultDataMap().get(ComponentUtil.getFessConfig().getIndexFieldRole()) instanceof final List<?> configRoles) {
-            roles.addAll((List<String>) configRoles);
-        }
+    /** The members who may read the content, and the permissions of the parameters. */
+    private static Set<String> getGrantedRoles(final Settings settings, final JsonNode project, final String visibility,
+            final Content content, final GitLabReaders.Members members) {
+        final Set<String> roles = new LinkedHashSet<>(members.atLeast(content.accessLevel));
         roles.addAll(settings.defaultRoles());
         // "private" means only project members, whatever the visibility of the project
-        if (settings.permissionSync()
-                && content.features.stream().allMatch(feature -> "enabled".equals(project.path(feature + "_access_level").asText()))) {
+        if (content.features.stream().allMatch(feature -> "enabled".equals(project.path(feature + "_access_level").asText()))) {
             if ("public".equals(visibility)) {
                 roles.addAll(settings.publicRoles());
             } else if ("internal".equals(visibility)) {
                 roles.addAll(settings.internalRoles());
             }
         }
-        return List.copyOf(roles);
+        return roles;
     }
 
     private void crawlIssuables(final Crawl crawl, final Project project, final String resource, final String type,
@@ -420,7 +441,9 @@ public class GitLabDataStore extends AbstractDataStore {
         final Map<String, Object> dataMap = new HashMap<>(crawl.defaultDataMap());
         try {
             crawlerStatsHelper.begin(statsKey);
-            dataMap.put(ComponentUtil.getFessConfig().getIndexFieldRole(), new ArrayList<>(roles));
+            if (crawl.settings().useRoles()) {
+                fields.put("roles", new ArrayList<>(roles));
+            }
             final Map<String, Object> resultMap = new LinkedHashMap<>(crawl.paramMap().asMap());
             resultMap.computeIfPresent(GitLabClient.TOKEN_PARAM, (k, v) -> null);
             resultMap.put("gitlab", fields);
@@ -458,7 +481,7 @@ public class GitLabDataStore extends AbstractDataStore {
         }
     }
 
-    private Settings readSettings(final DataStoreParams paramMap) {
+    private Settings readSettings(final DataStoreParams paramMap, final boolean useRoles) {
         final List<String> ids = split(paramMap.getAsString(CONTENT_PARAM, "issues,merge_requests,files,wiki"));
         final List<Content> content = Arrays.stream(Content.values()).filter(value -> ids.contains(value.id())).toList();
         if (content.isEmpty() || content.size() != ids.size()) {
@@ -470,27 +493,19 @@ public class GitLabDataStore extends AbstractDataStore {
                 throw new DataStoreException(PROJECTS_PARAM + " takes full project paths such as group/project: " + project);
             }
         }
-        final boolean permissionSync = isPermissionSync(paramMap.getAsString(PERMISSION_SYNC_PARAM));
         GitLabReaders.UserName userName = null;
-        if (permissionSync) {
+        if (useRoles) {
             final String value = paramMap.getAsString(USER_NAME_PARAM, StringUtil.EMPTY).trim();
             userName = Arrays.stream(GitLabReaders.UserName.values())
                     .filter(v -> v.name().equalsIgnoreCase(value))
                     .findFirst()
-                    .orElseThrow(() -> new DataStoreException(USER_NAME_PARAM + " is required when " + PERMISSION_SYNC_PARAM
-                            + " is true: username or email, whichever names your Fess users."));
+                    .orElseThrow(() -> new DataStoreException(USER_NAME_PARAM + " is required when a script uses " + ROLES_VALUE
+                            + ": username or email, whichever names your Fess users."));
         }
         final List<String> defaultRoles = toRoles(paramMap, DEFAULT_PERMISSIONS_PARAM);
         final List<String> internalRoles = toRoles(paramMap, INTERNAL_PERMISSIONS_PARAM);
-        if (permissionSync) {
-            final List<String> guestRoles = ComponentUtil.getFessConfig().getSearchGuestRoleList();
-            if (defaultRoles.stream().anyMatch(guestRoles::contains)) {
-                throw new DataStoreException(DEFAULT_PERMISSIONS_PARAM + " would make private projects public. Use "
-                        + PUBLIC_PERMISSIONS_PARAM + " for the public ones.");
-            }
-            if (internalRoles.stream().anyMatch(guestRoles::contains)) {
-                throw new DataStoreException(INTERNAL_PERMISSIONS_PARAM + " would show internal projects to anonymous users.");
-            }
+        if (useRoles && internalRoles.stream().anyMatch(ComponentUtil.getFessConfig().getSearchGuestRoleList()::contains)) {
+            throw new DataStoreException(INTERNAL_PERMISSIONS_PARAM + " would show internal projects to anonymous users.");
         }
         final String maxFileSize = paramMap.getAsString(MAX_FILE_SIZE_PARAM, "10485760").trim();
         if (!maxFileSize.matches("\\d{1,9}")) {
@@ -499,13 +514,8 @@ public class GitLabDataStore extends AbstractDataStore {
         final List<String> suffixes = split(paramMap.getAsString(FILE_SUFFIXES_PARAM, ".md,.markdown,.txt,.rst,.adoc")).stream()
                 .map(suffix -> suffix.toLowerCase(Locale.ROOT))
                 .toList();
-        return new Settings(content, suffixes, Integer.parseInt(maxFileSize), permissionSync, userName, defaultRoles,
+        return new Settings(content, suffixes, Integer.parseInt(maxFileSize), useRoles, userName, defaultRoles,
                 toRoles(paramMap, PUBLIC_PERMISSIONS_PARAM), internalRoles, projects);
-    }
-
-    /** Only an explicit {@code false} turns permission sync off. */
-    private static boolean isPermissionSync(final String value) {
-        return value == null || !Constants.FALSE.equalsIgnoreCase(value.trim());
     }
 
     private static List<String> toRoles(final DataStoreParams paramMap, final String name) {
