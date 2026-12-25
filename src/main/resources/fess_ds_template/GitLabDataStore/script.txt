@@ -3,3 +3,4 @@ title=gitlab.title
 content=gitlab.content
 digest=gitlab.content
 last_modified=gitlab.updated
+role=gitlab.roles
