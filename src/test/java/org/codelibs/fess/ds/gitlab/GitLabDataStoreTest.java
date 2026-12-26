@@ -202,7 +202,7 @@ public class GitLabDataStoreTest extends UnitDsTestCase {
     private void defaultRoutes() {
         callback.clear();
         projects(project(1, "group/app", "private"));
-        members(member(11, "Alice", 30));
+        members(member(11, "alice", 30));
         server.list("/projects/1/issues", issue(1));
         server.list("/projects/1/issues/1/notes", note("issue comment"));
         server.list("/projects/1/merge_requests", mergeRequest(1));
@@ -610,7 +610,21 @@ public class GitLabDataStoreTest extends UnitDsTestCase {
 
         crawl(params("user_name", "email", "content", "issues"));
 
-        assertEquals(List.of("1alice@example.com", "Rconfig"), roles("/issues/1"));
+        assertEquals(List.of("1alice@Example.com", "Rconfig"), roles("/issues/1"));
+    }
+
+    @Test
+    public void test_namesKeepTheirCase() {
+        defaultRoutes();
+        members(member(1, "Alice", 30));
+        server.list("/users", with(adminUser(1, "alice"), "email", "\"Alice.Smith@Example.com\""));
+
+        crawl(params("content", "issues"));
+        assertEquals(List.of("1Alice", "Rconfig"), roles("/issues/1"));
+
+        callback.clear();
+        crawl(params("user_name", "email", "content", "issues"));
+        assertEquals(List.of("1Alice.Smith@Example.com", "Rconfig"), roles("/issues/1"));
     }
 
     @Test

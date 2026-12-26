@@ -143,8 +143,8 @@ while `gitlab.roles` is used, whatever the **Permissions** field holds.
 | `email` | The primary email address of the account | Needs the token of an administrator. Accounts which are not confirmed get no role. Check that your GitLab makes people confirm their address. |
 | `username` | The GitLab username | Only where the accounts of GitLab and Fess come from the same directory. Where people choose their own username, it can equal the name of another person in Fess. |
 
-Names are lowercased. A user whose name is the guest user of Fess (`guest`) or contains a backslash
-gets no role.
+The role is made from the name as GitLab gives it, so it has to match the name Fess knows, case
+included. A user whose name is the guest user of Fess (`guest`) or contains a backslash gets no role.
 
 ### Public and internal projects
 

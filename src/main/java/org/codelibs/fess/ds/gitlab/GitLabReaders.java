@@ -22,7 +22,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -105,8 +104,7 @@ public class GitLabReaders {
             if (!authorized.contains(id) || !isUsable(member, today)) {
                 return;
             }
-            final String name =
-                    (emails == null ? member.path("username").asText("") : emails.getOrDefault(id, "")).trim().toLowerCase(Locale.ROOT);
+            final String name = (emails == null ? member.path("username").asText("") : emails.getOrDefault(id, "")).trim();
             // Fess drops everything up to a backslash from such a name, which would name someone else
             final String role = name.isEmpty() || name.contains("\\") ? null : systemHelper.getSearchRoleByUser(name);
             if (role == null || guestRoles.contains(role)) {
